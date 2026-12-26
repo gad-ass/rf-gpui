@@ -1257,6 +1257,25 @@ impl WindowGlyphCache {
     }
 }
 
+/// Whether an element of `size` with `corner_radii` is painted as a full circle. Layout rounds each
+/// edge to a device pixel by itself, so at 125 % a circle can be one device pixel wider than high.
+fn is_circle(corner_radii: &Corners<Pixels>, size: Size<Pixels>, scale_factor: f32) -> bool {
+    let device_pixel = px(1. / scale_factor);
+    let rounding = px(0.01);
+    let radius = size.width.min(size.height) / 2.;
+    let slack = device_pixel / 2. + rounding;
+    radius > slack
+        && (size.width - size.height).abs() <= device_pixel + rounding
+        && [
+            corner_radii.top_left,
+            corner_radii.top_right,
+            corner_radii.bottom_right,
+            corner_radii.bottom_left,
+        ]
+        .into_iter()
+        .all(|corner| corner + slack >= radius)
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -1273,6 +1292,7 @@ pub struct Window {
     text_system: Rc<WindowTextSystem>,
     glyph_cache: WindowGlyphCache,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
+    corner_radius_scale: Rc<Cell<f32>>,
     /// Whether the platform window can show subpixel text, read once per frame because some
     /// platforms borrow or lock the window to answer.
     can_use_subpixel_rendering: bool,
@@ -2480,6 +2500,7 @@ impl Window {
             text_system,
             glyph_cache: WindowGlyphCache::new(),
             text_rendering_mode: cx.text_rendering_mode.clone(),
+            corner_radius_scale: cx.corner_radius_scale.clone(),
             can_use_subpixel_rendering,
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
@@ -3772,6 +3793,24 @@ impl Window {
     #[inline]
     fn wave_thickness(&self, value: Pixels) -> ScaledPixels {
         value.max(px(0.)).scale(self.scale_factor())
+    }
+
+    /// Applies [`App::set_corner_radius_scale`] to an element of `size`. A circle has no corners to
+    /// scale: a radio button or a colored dot stays round.
+    #[inline]
+    fn scale_corner_radii(
+        &self,
+        corner_radii: Corners<Pixels>,
+        size: Size<Pixels>,
+    ) -> Corners<Pixels> {
+        let scale = self.corner_radius_scale.get();
+        if scale >= 1. || is_circle(&corner_radii, size, self.scale_factor()) {
+            return corner_radii;
+        }
+        // Without the clamp, the huge radius that asks for a pill would still be huge.
+        corner_radii
+            .clamp_radii_for_quad_size(size)
+            .map(|radius| *radius * scale)
     }
 
     /// Scales `corner_radii` to device pixels. Radii that fit within `size` are clamped to fit
@@ -5219,6 +5258,7 @@ impl Window {
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
+        let corner_radii = self.scale_corner_radii(corner_radii, bounds.size);
         for shadow in shadows {
             if shadow.inset {
                 continue;
@@ -5260,6 +5300,7 @@ impl Window {
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
         let element_bounds = self.cover_bounds(bounds);
+        let corner_radii = self.scale_corner_radii(corner_radii, bounds.size);
         let element_corner_radii = corner_radii.scale(scale_factor);
         for shadow in shadows {
             if !shadow.inset {
@@ -5349,8 +5390,11 @@ impl Window {
         let opacity = self.element_opacity();
         let snapped_bounds = self.snap_bounds(quad.bounds);
         let snapped_border_widths = self.snap_border_widths(quad.border_widths);
-        let corner_radii =
-            self.snap_corner_radii(quad.corner_radii, quad.bounds.size, snapped_bounds.size);
+        let corner_radii = self.snap_corner_radii(
+            self.scale_corner_radii(quad.corner_radii, quad.bounds.size),
+            quad.bounds.size,
+            snapped_bounds.size,
+        );
         let quad = Quad {
             order: 0,
             bounds: snapped_bounds,
@@ -5900,7 +5944,8 @@ impl Window {
             }
         };
 
-        let corner_radii = corner_radii
+        let corner_radii = self
+            .scale_corner_radii(corner_radii, visible_bounds.size)
             .scale(self.scale_factor())
             .clamp_radii_for_quad_size(visible_bounds_snapped.size);
         let opacity = self.element_opacity();
@@ -11866,6 +11911,148 @@ mod tests {
             assert!(!rounded.is_empty());
             for quad in rounded {
                 assert_eq!(quad.corner_radii, expected);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn test_corner_radius_scale_reaches_every_painted_corner(cx: &mut TestAppContext) {
+        // Half the shorter side is 20, so 100 is a pill. At 1 every radius is kept as it is, even
+        // one that is too large; only `paint_image` clamps those by itself.
+        for (corner_scale, expected) in [
+            (0.5, [px(1.), px(4.), px(10.), px(10.)]),
+            (0., [px(0.), px(0.), px(0.), px(0.)]),
+            (1., [px(2.), px(8.), px(20.), px(100.)]),
+        ] {
+            cx.update(|cx| cx.set_corner_radius_scale(corner_scale));
+            test_paint_at_scales(cx, move |window| {
+                let radii = [px(2.), px(8.), px(20.), px(100.)];
+                for (radius, expected) in radii.into_iter().zip(expected) {
+                    window.clear_painted_scene();
+                    let bounds = Bounds::new(point(px(0.), px(0.)), size(px(60.), px(40.)));
+                    let shadow = |inset| crate::BoxShadow {
+                        color: crate::black(),
+                        offset: point(px(0.), px(0.)),
+                        blur_radius: px(4.),
+                        spread_radius: px(0.),
+                        inset,
+                    };
+                    window.paint_drop_shadows(bounds, Corners::all(radius), &[shadow(false)]);
+                    window.paint_quad(crate::fill(bounds, crate::red()).corner_radii(radius));
+                    window.paint_inset_shadows(bounds, Corners::all(radius), &[shadow(true)]);
+                    let picture = std::sync::Arc::new(crate::RenderImage::for_test(1, 4, 4));
+                    window
+                        .paint_image(bounds, bounds, Corners::all(radius), picture, 0, false)
+                        .unwrap();
+                    let expected_image =
+                        Corners::all(expected.min(px(20.))).scale(window.scale_factor());
+                    let expected = Corners::all(expected).scale(window.scale_factor());
+                    let scene = window.flatten_painted_scene();
+                    let rounded = scene
+                        .quads
+                        .iter()
+                        .map(|quad| quad.corner_radii)
+                        .max_by_key(|radii| radii.top_left);
+                    assert_eq!(rounded, Some(expected));
+                    assert_eq!(scene.shadows.len(), 2);
+                    for shadow in &scene.shadows {
+                        assert_eq!(shadow.shape_corner_radii, expected);
+                    }
+                    let [picture] = scene.polychrome_sprites.as_slice() else {
+                        panic!("the picture should be painted once");
+                    };
+                    assert_eq!(picture.corner_radii, expected_image);
+                }
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn test_corner_radius_scale_only_takes_roundness_away(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            assert_eq!(cx.corner_radius_scale(), 1.);
+            for (asked, kept) in [(3., 1.), (-1., 0.), (0.75, 0.75), (f32::NAN, 1.)] {
+                cx.set_corner_radius_scale(asked);
+                assert_eq!(cx.corner_radius_scale(), kept);
+            }
+        });
+    }
+
+    #[test]
+    fn test_only_a_square_rounded_to_its_middle_is_a_circle() {
+        let is_circle = |radius: f32, width: f32, height: f32, scale| {
+            super::is_circle(
+                &Corners::all(px(radius)),
+                size(px(width), px(height)),
+                scale,
+            )
+        };
+        for scale in [1., 1.25, 1.5, 2.] {
+            let dp = 1. / scale;
+            for radius in [8., 9999.] {
+                assert!(is_circle(radius, 16., 16., scale));
+                // an edge rounded to the next device pixel
+                assert!(is_circle(radius, 16. + dp, 16., scale));
+                assert!(is_circle(radius, 16., 16. - dp, scale));
+                assert!(is_circle(radius, 16. + dp, 16. + dp, scale));
+                // a switch's track, a badge, a scrollbar's thumb
+                assert!(!is_circle(radius, 40., 16., scale));
+                assert!(!is_circle(radius, 4., 60., scale));
+                assert!(!is_circle(radius, 19., 16., scale));
+            }
+            // a tile with ordinary corners
+            assert!(!is_circle(7., 16., 16., scale));
+            assert!(!is_circle(8., 40., 40., scale));
+            assert!(!is_circle(0., 16., 16., scale));
+            assert!(!is_circle(0., 0., 0., scale));
+            assert!(!is_circle(0., 1., 1., scale));
+        }
+        let mut tab = Corners::all(px(8.));
+        tab.bottom_left = px(0.);
+        assert!(!super::is_circle(&tab, size(px(16.), px(16.)), 1.));
+    }
+
+    #[gpui::test]
+    fn test_the_corner_radius_scale_leaves_circles_round(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_corner_radius_scale(0.25));
+        test_paint_at_scales(cx, |window| {
+            let scale = window.scale_factor();
+            // a circle with a border and a shadow of its own, and a pill, both off the pixel grid
+            for (width, scaled) in [(px(16.), false), (px(40.), true)] {
+                window.clear_painted_scene();
+                let bounds = Bounds::new(point(px(3.3), px(5.7)), size(width, px(16.)));
+                let shadow = |inset| crate::BoxShadow {
+                    color: crate::black(),
+                    offset: point(px(0.), px(1.)),
+                    blur_radius: px(2.),
+                    spread_radius: px(0.),
+                    inset,
+                };
+                let radii = Corners::all(px(8.));
+                window.paint_drop_shadows(bounds, radii, &[shadow(false)]);
+                window.paint_quad(
+                    crate::fill(bounds, crate::red())
+                        .corner_radii(radii)
+                        .border_widths(px(1.))
+                        .border_color(crate::black()),
+                );
+                window.paint_inset_shadows(bounds, radii, &[shadow(true)]);
+                let scene = window.flatten_painted_scene();
+                let quad = scene
+                    .quads
+                    .iter()
+                    .map(|quad| quad.corner_radii.top_left.0)
+                    .fold(0., f32::max);
+                let shadows = scene
+                    .shadows
+                    .iter()
+                    .map(|s| s.shape_corner_radii.top_left.0);
+                for radius in shadows.chain([quad]) {
+                    // (a painted circle may lose half a device pixel to rounding)
+                    let round = radius >= 8. * scale - 0.51;
+                    assert_eq!(round, !scaled, "{width:?} at {scale}: {radius}");
+                    assert!(round || radius <= 2. * scale + 0.01);
+                }
             }
         });
     }
