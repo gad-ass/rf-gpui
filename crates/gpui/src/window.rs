@@ -1257,6 +1257,15 @@ impl WindowGlyphCache {
     }
 }
 
+/// A corner scale as it is kept: from 0 to 1, and 1 for NaN.
+pub(crate) fn valid_corner_radius_scale(scale: f32) -> f32 {
+    if scale.is_nan() {
+        1.
+    } else {
+        scale.clamp(0., 1.)
+    }
+}
+
 /// Whether an element of `size` with `corner_radii` is painted as a full circle. Layout rounds each
 /// edge to a device pixel by itself, so at 125 % a circle can be one device pixel wider than high.
 fn is_circle(corner_radii: &Corners<Pixels>, size: Size<Pixels>, scale_factor: f32) -> bool {
@@ -1293,6 +1302,7 @@ pub struct Window {
     glyph_cache: WindowGlyphCache,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     corner_radius_scale: Rc<Cell<f32>>,
+    own_corner_radius_scale: Option<f32>,
     /// Whether the platform window can show subpixel text, read once per frame because some
     /// platforms borrow or lock the window to answer.
     can_use_subpixel_rendering: bool,
@@ -2501,6 +2511,7 @@ impl Window {
             glyph_cache: WindowGlyphCache::new(),
             text_rendering_mode: cx.text_rendering_mode.clone(),
             corner_radius_scale: cx.corner_radius_scale.clone(),
+            own_corner_radius_scale: None,
             can_use_subpixel_rendering,
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
@@ -3795,7 +3806,26 @@ impl Window {
         value.max(px(0.)).scale(self.scale_factor())
     }
 
-    /// Applies [`App::set_corner_radius_scale`] to an element of `size`. A circle has no corners to
+    /// Gives this window a corner scale of its own in place of [`App::set_corner_radius_scale`],
+    /// lower or higher than that one, with the same range. `None`, the default, follows the
+    /// application. A change made while the window is being drawn shows in what is painted after
+    /// it; cached views keep the corners they were painted with until the next
+    /// [`Window::refresh`].
+    pub fn set_corner_radius_scale(&mut self, scale: Option<f32>) {
+        let scale = scale.map(valid_corner_radius_scale);
+        if self.own_corner_radius_scale != scale {
+            self.own_corner_radius_scale = scale;
+            self.refresh();
+        }
+    }
+
+    /// Returns the corner scale this window is painted with: its own, or the application's.
+    pub fn corner_radius_scale(&self) -> f32 {
+        self.own_corner_radius_scale
+            .unwrap_or_else(|| self.corner_radius_scale.get())
+    }
+
+    /// Applies [`Window::corner_radius_scale`] to an element of `size`. A circle has no corners to
     /// scale: a radio button or a colored dot stays round.
     #[inline]
     fn scale_corner_radii(
@@ -3803,7 +3833,7 @@ impl Window {
         corner_radii: Corners<Pixels>,
         size: Size<Pixels>,
     ) -> Corners<Pixels> {
-        let scale = self.corner_radius_scale.get();
+        let scale = self.corner_radius_scale();
         if scale >= 1. || is_circle(&corner_radii, size, self.scale_factor()) {
             return corner_radii;
         }
@@ -12055,6 +12085,39 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[gpui::test]
+    fn test_a_window_can_have_a_corner_radius_scale_of_its_own(cx: &mut TestAppContext) {
+        for (app, own, expected) in [
+            (1., Some(0.5), 0.5),
+            (0., Some(1.), 1.),
+            (0.5, Some(-1.), 0.),
+            (0.5, Some(3.), 1.),
+            (0.5, Some(f32::NAN), 1.),
+            (0.25, None, 0.25),
+            (1., None, 1.),
+        ] {
+            cx.update(|cx| cx.set_corner_radius_scale(app));
+            test_paint_at_scales(cx, move |window| {
+                window.set_corner_radius_scale(own);
+                assert_eq!(window.corner_radius_scale(), expected);
+                window.clear_painted_scene();
+                let bounds = Bounds::new(point(px(0.), px(0.)), size(px(60.), px(40.)));
+                window.paint_quad(crate::fill(bounds, crate::red()).corner_radii(px(8.)));
+                let expected = Corners::all(px(8. * expected)).scale(window.scale_factor());
+                let scene = window.flatten_painted_scene();
+                let rounded = scene
+                    .quads
+                    .iter()
+                    .map(|quad| quad.corner_radii)
+                    .max_by_key(|radii| radii.top_left);
+                assert_eq!(rounded, Some(expected));
+                // following the application again
+                window.set_corner_radius_scale(None);
+                assert_eq!(window.corner_radius_scale(), app);
+            });
+        }
     }
 
     pub(super) struct PaintTestView(pub(super) Rc<dyn Fn(&mut Window)>);

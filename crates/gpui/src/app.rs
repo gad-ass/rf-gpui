@@ -2030,13 +2030,10 @@ impl App {
     /// from 1, the default, which paints each radius as its element asks, down to 0, which makes
     /// every corner square. Values outside that range are clamped to it, and NaN counts as 1. A
     /// radius larger than half the element's shorter side counts as that half, so a pill gets less
-    /// round too. A full circle has no corners and stays one.
+    /// round too. A full circle has no corners and stays one. A window can have a scale of its own
+    /// ([`Window::set_corner_radius_scale`]).
     pub fn set_corner_radius_scale(&mut self, scale: f32) {
-        let scale = if scale.is_nan() {
-            1.
-        } else {
-            scale.clamp(0., 1.)
-        };
+        let scale = crate::window::valid_corner_radius_scale(scale);
         if self.corner_radius_scale.replace(scale) != scale {
             self.refresh_windows();
         }
