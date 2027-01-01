@@ -12109,6 +12109,80 @@ mod tests {
         });
     }
 
+    /// A window with a shadow, a quad and a picture that have round corners, and to the right of them,
+    /// from 200 on, a circle and a square.
+    fn window_with_round_corners(cx: &mut TestAppContext) -> crate::WindowHandle<PaintTestView> {
+        let picture = std::sync::Arc::new(crate::RenderImage::for_test(1, 4, 4));
+        cx.add_window(move |_, _| {
+            PaintTestView(Rc::new(move |window| {
+                let at = |x, y, width, height| {
+                    Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+                };
+                let round = Corners::all(px(8.));
+                let shadow = crate::BoxShadow {
+                    color: crate::black(),
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(4.),
+                    spread_radius: px(0.),
+                    inset: false,
+                };
+                window.paint_drop_shadows(at(20., 20., 60., 40.), round, &[shadow]);
+                window.paint_quad(
+                    crate::fill(at(20., 20., 60., 40.), crate::red()).corner_radii(round),
+                );
+                let below = at(20., 100., 60., 40.);
+                window
+                    .paint_image(below, below, round, picture.clone(), 0, false)
+                    .unwrap();
+                window.paint_quad(
+                    crate::fill(at(200., 20., 16., 16.), crate::red()).corner_radii(round),
+                );
+                window.paint_quad(crate::fill(at(200., 60., 20., 20.), crate::red()));
+            }))
+        })
+    }
+
+    /// Draws the window again and says what a renderer that keeps the last frame would draw of it.
+    fn redrawn(
+        window: crate::WindowHandle<PaintTestView>,
+        changes: &mut crate::SceneChanges,
+        cx: &mut TestAppContext,
+    ) -> crate::SceneChange {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            changes.note(&window.rendered_frame.scene)
+        })
+        .unwrap()
+    }
+
+    /// That all with round corners is inside `change`, and the circle and the square are not.
+    fn assert_round_corners_are_redrawn(change: crate::SceneChange, scale_factor: f32) {
+        let crate::SceneChange::Within(area) = change else {
+            panic!("a part of the window should be drawn again: {change:?}");
+        };
+        let round = Bounds::from_corners(point(px(20.), px(20.)), point(px(80.), px(140.)));
+        assert_eq!(area.union(&round.scale(scale_factor)), area);
+        assert!(area.right().0 < 200. * scale_factor, "{area:?}");
+    }
+
+    #[gpui::test]
+    fn test_a_new_corner_radius_scale_draws_the_corners_again(cx: &mut TestAppContext) {
+        let window = window_with_round_corners(cx);
+        let scale_factor = cx
+            .update_window(window.into(), |_, window, _| window.scale_factor())
+            .unwrap();
+        let mut changes = crate::SceneChanges::default();
+        redrawn(window, &mut changes, cx);
+        for scale in [0.5, 0., 1.] {
+            cx.update(|cx| cx.set_corner_radius_scale(scale));
+            assert_round_corners_are_redrawn(redrawn(window, &mut changes, cx), scale_factor);
+            assert_eq!(
+                redrawn(window, &mut changes, cx),
+                crate::SceneChange::Nothing
+            );
+        }
+    }
+
     pub(super) struct PaintTestView(pub(super) Rc<dyn Fn(&mut Window)>);
 
     impl Render for PaintTestView {
