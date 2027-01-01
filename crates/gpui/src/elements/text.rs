@@ -750,14 +750,30 @@ impl TextMeasure {
             if let Some(max_lines) = text_style.line_clamp
                 && let Some(wrap_width) = wrap_width
             {
-                line_wrapper.truncate_wrapped_line(
+                let (shortened, shortened_runs) = line_wrapper.truncate_wrapped_line(
                     text.clone(),
                     wrap_width,
                     max_lines,
                     &truncation_affix,
                     &runs,
                     truncate_from,
-                )
+                );
+                // The cut is decided on characters measured one by one, as below. Joined
+                // letters (Arabic, Persian) are much narrower than isolated ones, so text
+                // that fits its rows was cut. Ask the real shaping before believing it. A
+                // text many times longer than what was kept cannot fit and is not shaped.
+                if matches!(shortened_runs, Cow::Owned(_))
+                    && text.len() <= shortened.len() * 4 + 64
+                    && let Some(wrapped) = window
+                        .text_system()
+                        .shape_text(text.clone(), font_size, &runs, Some(wrap_width), None)
+                        .log_err()
+                    && wrapped.iter().map(|line| line.row_count()).sum::<usize>() <= max_lines
+                {
+                    (text.clone(), Cow::Borrowed(runs.as_slice()))
+                } else {
+                    (shortened, shortened_runs)
+                }
             } else if let Some(unclipped) = window
                 .text_system()
                 .shape_text(text.clone(), font_size, &runs, None, None)
@@ -1496,6 +1512,97 @@ mod tests {
             assert!(layout.position_for_index(expected.len() + 1).is_none());
             let bottom = layout.bounds().origin + point(px(1.), layout.line_height() * 2.);
             assert_eq!(layout.index_for_position(bottom), Err(expected.len()));
+        }
+    }
+
+    /// Draws every string of more than one character half as wide as its characters alone, as
+    /// joined Arabic letters are narrower than isolated ones.
+    struct JoiningTextSystem;
+
+    impl crate::PlatformTextSystem for JoiningTextSystem {
+        fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
+            crate::NoopTextSystem.add_fonts(fonts)
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn font_id(&self, descriptor: &crate::Font) -> anyhow::Result<crate::FontId> {
+            crate::NoopTextSystem.font_id(descriptor)
+        }
+        fn font_metrics(&self, font_id: crate::FontId) -> crate::FontMetrics {
+            crate::NoopTextSystem.font_metrics(font_id)
+        }
+        fn typographic_bounds(
+            &self,
+            font_id: crate::FontId,
+            glyph_id: crate::GlyphId,
+        ) -> anyhow::Result<Bounds<f32>> {
+            crate::NoopTextSystem.typographic_bounds(font_id, glyph_id)
+        }
+        fn advance(
+            &self,
+            font_id: crate::FontId,
+            glyph_id: crate::GlyphId,
+        ) -> anyhow::Result<crate::Size<f32>> {
+            crate::NoopTextSystem.advance(font_id, glyph_id)
+        }
+        fn glyph_for_char(&self, font_id: crate::FontId, ch: char) -> Option<crate::GlyphId> {
+            crate::NoopTextSystem.glyph_for_char(font_id, ch)
+        }
+        fn glyph_raster_bounds(
+            &self,
+            params: &crate::RenderGlyphParams,
+        ) -> anyhow::Result<Bounds<crate::DevicePixels>> {
+            crate::NoopTextSystem.glyph_raster_bounds(params)
+        }
+        fn rasterize_glyph(
+            &self,
+            params: &crate::RenderGlyphParams,
+            bounds: Bounds<crate::DevicePixels>,
+        ) -> anyhow::Result<(crate::Size<crate::DevicePixels>, Vec<u8>)> {
+            crate::NoopTextSystem.rasterize_glyph(params, bounds)
+        }
+        fn layout_line(
+            &self,
+            text: &str,
+            font_size: Pixels,
+            runs: &[crate::FontRun],
+        ) -> crate::LineLayout {
+            let joined = text.chars().count() > 1;
+            let drawn = if joined { font_size / 2. } else { font_size };
+            crate::LineLayout {
+                font_size,
+                ..crate::NoopTextSystem.layout_line(text, drawn, runs)
+            }
+        }
+        fn recommended_rendering_mode(
+            &self,
+            font_id: crate::FontId,
+            font_size: Pixels,
+        ) -> crate::TextRenderingMode {
+            crate::NoopTextSystem.recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    #[test]
+    fn clamped_text_that_fits_when_shaped_is_not_cut() {
+        let mut cx = crate::TestAppContext::builder()
+            .with_text_system(std::sync::Arc::new(JoiningTextSystem))
+            .build();
+        let mut window = cx.add_empty_window();
+        for (text, cut) in [("αβγ δεζ ηθι", false), ("αβγ δεζ ηθι κλμ νξο πρσ", true)] {
+            let element = StyledText::new(text);
+            let layout = element.layout().clone();
+            window.draw(point(px(0.), px(0.)), size(px(50.), px(100.)), |_, _| {
+                div()
+                    .w_full()
+                    .text_size(px(20.))
+                    .line_clamp(2)
+                    .text_ellipsis()
+                    .child(element)
+            });
+            assert_eq!(layout.text() != text, cut, "{:?}", layout.text());
+            assert_eq!(layout.text().ends_with('…'), cut);
         }
     }
 
