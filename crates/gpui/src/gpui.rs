@@ -237,8 +237,8 @@ pub use interactive::{
     KeyboardButton, KeyboardClickEvent, LongPressEvent, ModifiersChangedEvent, MouseButton,
     MouseClickEvent, MouseDownEvent, MouseEvent, MouseExitEvent, MouseMoveEvent,
     MousePressureEvent, MouseUpEvent, NavigationDirection, PinchEvent, PlatformInput,
-    PressureStage, ScrollDelta, ScrollEvent, ScrollSource, TouchClickEvent, TouchDragEvent,
-    TouchEvent, TouchId, TouchPhase,
+    PressureStage, ScrollDelta, ScrollEvent, ScrollRoom, ScrollSource, TouchClickEvent,
+    TouchDragEvent, TouchEvent, TouchId, TouchPhase,
 };
 pub use keymap::{
     BindingIndex, ContextEntry, KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex,
@@ -312,7 +312,7 @@ pub use profiler::{
 };
 pub use refineable::{Cascade, CascadeSlot, IsEmpty, Refineable};
 pub use rtl::{layout_rtl, mirrored_text_align, set_layout_rtl};
-pub use scene::{
+pub use scene::{SceneChange, SceneChanges, 
     BorderStyle, ContentMask, DrawOrder, HitboxId, MonochromeSprite, NativeViewId, PaddedBool32,
     PaintNativeView, PaintSurface, PaintedPath, PathPaint, PolychromeSprite, Primitive,
     PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId, SubpixelSprite, Underline, quad_depth,

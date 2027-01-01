@@ -39,6 +39,8 @@ pub(crate) struct DirectXAtlas {
 }
 
 struct DirectXAtlasTextures {
+    /// Counts the tiles that were given back: their place can then hold another image under the same ids.
+    removals: u64,
     device: ID3D11Device,
     device_context: ID3D11DeviceContext,
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
@@ -61,6 +63,7 @@ struct DirectXAtlasTexture {
 impl DirectXAtlas {
     pub(crate) fn new(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Self {
         let state = AtlasState::new(DirectXAtlasTextures {
+            removals: 0,
             device: device.clone(),
             device_context: device_context.clone(),
             monochrome_textures: Default::default(),
@@ -87,12 +90,18 @@ impl DirectXAtlas {
         Some(texture.view.clone())
     }
 
+    /// Changes whenever a tile may have got another image than it had.
+    pub(crate) fn removals(&self) -> u64 {
+        self.state.borrow().backend.removals
+    }
+
     pub(crate) fn handle_device_lost(
         &self,
         device: &ID3D11Device,
         device_context: &ID3D11DeviceContext,
     ) {
         self.state.borrow_mut().clear(|textures| {
+            textures.removals += 1;
             textures.device = device.clone();
             textures.device_context = device_context.clone();
             textures.monochrome_textures = AtlasTextureList::default();
@@ -161,6 +170,7 @@ impl AtlasBackend for DirectXAtlasTextures {
     }
 
     fn remove(&mut self, tile: AtlasTile) {
+        self.removals += 1;
         let id = tile.texture_id;
 
         let textures = match id.kind {

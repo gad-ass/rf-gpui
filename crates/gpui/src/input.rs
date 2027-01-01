@@ -128,6 +128,11 @@ pub trait EntityInputHandler: 'static + Sized {
         true
     }
 
+    /// See [`InputHandler::hides_cursor_on_text_input`] for details
+    fn hides_cursor_on_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        true
+    }
+
     /// See [`InputHandler::text_input_configuration`] for details
     fn text_input_configuration(
         &mut self,
@@ -294,6 +299,11 @@ impl<V: EntityInputHandler> InputHandler for ElementInputHandler<V> {
             .update(cx, |view, cx| view.accepts_text_input(window, cx))
     }
 
+    fn hides_cursor_on_text_input(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        self.view
+            .update(cx, |view, cx| view.hides_cursor_on_text_input(window, cx))
+    }
+
     fn prefers_ime_for_printable_keys(&mut self, window: &mut Window, cx: &mut App) -> bool {
         self.view
             .update(cx, |view, cx| view.accepts_text_input(window, cx))
@@ -323,8 +333,8 @@ mod tests {
     use super::*;
     use crate::{
         AnyWindowHandle, AppContext as _, FocusHandle, InteractiveElement as _, IntoElement,
-        ParentElement as _, Render, Styled as _, TestAppContext, TextInputAction,
-        TextInputStateChange, canvas, div,
+        ParentElement as _, PlatformWindow as _, Render, Styled as _, TestAppContext,
+        TextInputAction, TextInputStateChange, canvas, div,
     };
 
     #[gpui::test]
@@ -500,6 +510,140 @@ mod tests {
                 TextInputStateChange::FocusLost,
             ]
         );
+    }
+
+    #[gpui::test]
+    fn entity_input_handler_can_keep_the_cursor_visible_on_text_input(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| CursorHideTestView {
+            focus_handle: cx.focus_handle(),
+            hides_cursor: false,
+            text: String::new(),
+        });
+        let view = window.root(cx).unwrap();
+        let mut test_window = cx.platform().expect_window(window.into());
+        let window = AnyWindowHandle::from(window);
+        let focus = view.read_with(cx, |view, _| view.focus_handle.clone());
+        cx.update(|cx| cx.set_cursor_hide_mode(crate::CursorHideMode::OnTextInput));
+        cx.update_window(window, |_, window, cx| {
+            window.focus(&focus, cx);
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+
+        let mut handler = test_window.take_input_handler().unwrap();
+        handler.replace_and_mark_text_in_range(None, "pin", None);
+        handler.replace_text_in_range(None, " ");
+        test_window.set_input_handler(handler);
+        assert!(cx.update(|cx| cx.is_cursor_visible()));
+        assert_eq!(view.read_with(cx, |view, _| view.text.clone()), "pin ");
+
+        view.update(cx, |view, _| view.hides_cursor = true);
+        let mut handler = test_window.take_input_handler().unwrap();
+        handler.replace_text_in_range(None, "a");
+        test_window.set_input_handler(handler);
+        assert!(!cx.update(|cx| cx.is_cursor_visible()));
+    }
+
+    struct CursorHideTestView {
+        focus_handle: FocusHandle,
+        hides_cursor: bool,
+        text: String,
+    }
+
+    impl Render for CursorHideTestView {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let view = cx.entity();
+            let focus_handle = self.focus_handle.clone();
+            div().size_full().track_focus(&self.focus_handle).child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        window.handle_input(
+                            &focus_handle,
+                            ElementInputHandler::new(bounds, view),
+                            cx,
+                        );
+                    },
+                )
+                .size_full(),
+            )
+        }
+    }
+
+    impl EntityInputHandler for CursorHideTestView {
+        fn hides_cursor_on_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+            self.hides_cursor
+        }
+
+        fn text_for_range(
+            &mut self,
+            _range: std::ops::Range<usize>,
+            _adjusted_range: &mut Option<std::ops::Range<usize>>,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> Option<String> {
+            None
+        }
+
+        fn selected_text_range(
+            &mut self,
+            _ignore_disabled_input: bool,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> Option<UTF16Selection> {
+            None
+        }
+
+        fn marked_text_range(
+            &self,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> Option<std::ops::Range<usize>> {
+            None
+        }
+
+        fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+        fn replace_text_in_range(
+            &mut self,
+            _range: Option<std::ops::Range<usize>>,
+            text: &str,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) {
+            self.text.push_str(text);
+        }
+
+        fn replace_and_mark_text_in_range(
+            &mut self,
+            _range: Option<std::ops::Range<usize>>,
+            new_text: &str,
+            _new_selected_range: Option<std::ops::Range<usize>>,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) {
+            self.text.push_str(new_text);
+        }
+
+        fn bounds_for_range(
+            &mut self,
+            _range_utf16: std::ops::Range<usize>,
+            _element_bounds: Bounds<Pixels>,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> Option<Bounds<Pixels>> {
+            None
+        }
+
+        fn character_index_for_point(
+            &mut self,
+            _point: crate::Point<Pixels>,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> Option<usize> {
+            None
+        }
     }
 
     struct ConfigurationTestView {

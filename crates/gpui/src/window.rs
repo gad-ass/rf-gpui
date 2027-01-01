@@ -20,11 +20,12 @@ use crate::{
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
     PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage, RenderSvgParams,
     ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels,
-    Scene, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
-    SubpixelSprite, Subscription, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
+    Scene, ScrollDelta, ScrollEvent, ScrollRoom, Shadow, SharedString, Size, SpriteAnimationId,
+    StrikethroughStyle, Style, SubpixelSprite, Subscription, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
+    WindowVisibility,
     app::Effect,
     arena::Arena,
     element::PathHash,
@@ -1345,6 +1346,8 @@ pub struct Window {
     default_prevented: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
+    /// The answers so far while `scroll_room_at` asks, `None` at any other time.
+    scroll_room: Option<ScrollRoom>,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -2544,6 +2547,7 @@ impl Window {
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
+            scroll_room: None,
             modifiers,
             capslock,
             scale_factor,
@@ -4320,6 +4324,16 @@ impl Window {
         self.tooltip_bounds.take();
 
         self.a11y.sync_active_flag();
+        if self.a11y.hold_heavy_tree(cx.background_executor().now()) {
+            self.a11y.quiet = Some(self.spawn(cx, async move |cx| {
+                cx.background_executor().timer(a11y::QUIET).await;
+                cx.update(|window, _| {
+                    window.a11y.release_heavy_tree();
+                    window.refresh();
+                })
+                .log_err();
+            }));
+        }
         if self.a11y.is_active() {
             let scale = self.scale_factor();
             self.a11y.begin_frame(accesskit::Rect {
@@ -4447,6 +4461,7 @@ impl Window {
                 scale_factor: self.scale_factor,
                 tab_stop_count: self.rendered_frame.tab_stops.tab_stop_count(),
             };
+            let sending = cx.background_executor().now();
             // clear the builder state regardless
             let tree_update = self.a11y.end_frame(frame_info);
 
@@ -4457,6 +4472,8 @@ impl Window {
                 );
                 self.platform_window.a11y_tree_update(tree_update);
             }
+            let took = cx.background_executor().now().duration_since(sending);
+            self.a11y.tree_sent(took);
         }
     }
 
@@ -6590,6 +6607,41 @@ impl Window {
                     .join(" ")
             })
             .unwrap_or_else(|| action.name().to_string())
+    }
+
+    /// The directions in which what is under `position` can be scrolled, counting every box that
+    /// a scroll there would reach.
+    ///
+    /// Nothing is kept for this between calls: the question goes through the window as a
+    /// [`ScrollEvent`] that scrolls by nothing, and what scrolls there answers it. An element that
+    /// scrolls in a listener of its own answers with [`Window::tell_scroll_room`]. Like any
+    /// scroll, it leaves [`Window::mouse_position`] at `position`. Call it between events, not
+    /// from inside an event listener.
+    pub fn scroll_room_at(&mut self, position: Point<Pixels>, cx: &mut App) -> ScrollRoom {
+        self.scroll_room = Some(ScrollRoom::default());
+        self.dispatch_event(
+            PlatformInput::Scroll(ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(Point::default()),
+                ..Default::default()
+            }),
+            cx,
+        );
+        self.scroll_room.take().unwrap_or_default()
+    }
+
+    /// Answers [`Window::scroll_room_at`] from a listener for [`ScrollEvent`]. Returns whether the
+    /// event is that question; it is then no scroll, and there is nothing else to do for it.
+    pub fn tell_scroll_room(&mut self, room: impl FnOnce() -> ScrollRoom) -> bool {
+        let Some(known) = self.scroll_room else {
+            return false;
+        };
+        let room = room();
+        self.scroll_room = Some(ScrollRoom {
+            horizontal: known.horizontal || room.horizontal,
+            vertical: known.vertical || room.vertical,
+        });
+        true
     }
 
     /// Dispatch a mouse, keyboard, or touch event on the window.
@@ -12117,6 +12169,80 @@ mod tests {
                 window.set_corner_radius_scale(None);
                 assert_eq!(window.corner_radius_scale(), app);
             });
+        }
+    }
+
+    /// A window with a shadow, a quad and a picture that have round corners, and to the right of them,
+    /// from 200 on, a circle and a square.
+    fn window_with_round_corners(cx: &mut TestAppContext) -> crate::WindowHandle<PaintTestView> {
+        let picture = std::sync::Arc::new(crate::RenderImage::for_test(1, 4, 4));
+        cx.add_window(move |_, _| {
+            PaintTestView(Rc::new(move |window| {
+                let at = |x, y, width, height| {
+                    Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+                };
+                let round = Corners::all(px(8.));
+                let shadow = crate::BoxShadow {
+                    color: crate::black(),
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(4.),
+                    spread_radius: px(0.),
+                    inset: false,
+                };
+                window.paint_drop_shadows(at(20., 20., 60., 40.), round, &[shadow]);
+                window.paint_quad(
+                    crate::fill(at(20., 20., 60., 40.), crate::red()).corner_radii(round),
+                );
+                let below = at(20., 100., 60., 40.);
+                window
+                    .paint_image(below, below, round, picture.clone(), 0, false)
+                    .unwrap();
+                window.paint_quad(
+                    crate::fill(at(200., 20., 16., 16.), crate::red()).corner_radii(round),
+                );
+                window.paint_quad(crate::fill(at(200., 60., 20., 20.), crate::red()));
+            }))
+        })
+    }
+
+    /// Draws the window again and says what a renderer that keeps the last frame would draw of it.
+    fn redrawn(
+        window: crate::WindowHandle<PaintTestView>,
+        changes: &mut crate::SceneChanges,
+        cx: &mut TestAppContext,
+    ) -> crate::SceneChange {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            changes.note(&window.rendered_frame.scene)
+        })
+        .unwrap()
+    }
+
+    /// That all with round corners is inside `change`, and the circle and the square are not.
+    fn assert_round_corners_are_redrawn(change: crate::SceneChange, scale_factor: f32) {
+        let crate::SceneChange::Within(area) = change else {
+            panic!("a part of the window should be drawn again: {change:?}");
+        };
+        let round = Bounds::from_corners(point(px(20.), px(20.)), point(px(80.), px(140.)));
+        assert_eq!(area.union(&round.scale(scale_factor)), area);
+        assert!(area.right().0 < 200. * scale_factor, "{area:?}");
+    }
+
+    #[gpui::test]
+    fn test_a_new_corner_radius_scale_draws_the_corners_again(cx: &mut TestAppContext) {
+        let window = window_with_round_corners(cx);
+        let scale_factor = cx
+            .update_window(window.into(), |_, window, _| window.scale_factor())
+            .unwrap();
+        let mut changes = crate::SceneChanges::default();
+        redrawn(window, &mut changes, cx);
+        for scale in [0.5, 0., 1.] {
+            cx.update(|cx| cx.set_corner_radius_scale(scale));
+            assert_round_corners_are_redrawn(redrawn(window, &mut changes, cx), scale_factor);
+            assert_eq!(
+                redrawn(window, &mut changes, cx),
+                crate::SceneChange::Nothing
+            );
         }
     }
 

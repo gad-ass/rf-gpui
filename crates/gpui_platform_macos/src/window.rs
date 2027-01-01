@@ -2955,6 +2955,8 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
             CursorStyle::PointingHand => msg_send![class!(NSCursor), pointingHandCursor],
             CursorStyle::ResizeLeft => msg_send![class!(NSCursor), resizeLeftCursor],
             CursorStyle::ResizeRight => msg_send![class!(NSCursor), resizeRightCursor],
+            // AppKit has no cursor with four arrows: its hand is what moves content there.
+            CursorStyle::AllScroll => msg_send![class!(NSCursor), closedHandCursor],
             CursorStyle::ResizeColumn => msg_send![class!(NSCursor), resizeLeftRightCursor],
             CursorStyle::ResizeRow => msg_send![class!(NSCursor), resizeUpDownCursor],
             CursorStyle::ResizeUp => msg_send![class!(NSCursor), resizeUpCursor],

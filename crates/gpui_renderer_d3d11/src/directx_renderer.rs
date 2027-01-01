@@ -12,8 +12,9 @@ use std::{
 use anyhow::{Context, Result};
 use gpui::{
     AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, SceneChange,
+    SceneChanges, Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -24,7 +25,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Direct3D11::{D3D11_RLDO_DETAIL, ID3D11Debug};
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0},
+        Foundation::{CloseHandle, HANDLE, HWND, RECT, S_OK, WAIT_OBJECT_0},
         Graphics::{
             Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
             Direct3D11::{
@@ -36,7 +37,8 @@ use windows::{
                 D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER, D3D11_CPU_ACCESS_WRITE,
                 D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK, D3D11_DEFAULT_STENCIL_WRITE_MASK,
                 D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK,
-                D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_FILL_SOLID,
+                D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO,
+                D3D11_FEATURE_D3D11_OPTIONS, D3D11_FEATURE_DATA_D3D11_OPTIONS, D3D11_FILL_SOLID,
                 D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FLOAT32_MAX, D3D11_MAP_WRITE_DISCARD,
                 D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC,
                 D3D11_STENCIL_OP_KEEP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
@@ -56,9 +58,9 @@ use windows::{
                     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT,
                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC,
                 },
-                DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
-                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_PRESENT_PARAMETERS,
+                DXGI_SCALING_NONE, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+                DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
                 DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1,
                 IDXGIDevice, IDXGIFactory6, IDXGISwapChain1, IDXGISwapChain2,
             },
@@ -160,6 +162,8 @@ pub(crate) struct DirectXRendererDevices {
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
     device_context1: Option<ID3D11DeviceContext1>,
+    /// A part of a target can be cleared (`ClearView`), which drawing only what changed needs.
+    clears_parts: bool,
     annotation: Option<ID3DUserDefinedAnnotation>,
 }
 
@@ -177,6 +181,106 @@ struct DirectXResources {
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
+
+    /// What the buffers above still hold of the frames before.
+    partial: PartialRedraw,
+}
+
+/// Lets a frame draw only what it changes. The whole window was filled again for every blink of a
+/// caret and every step of a selection box, which costs a card little, but WARP, and a weak card with
+/// a large screen, most of their time (rustyfiles #4488).
+///
+/// The swap chain is flip-sequential: a buffer comes back with the frame it held, `BUFFER_COUNT`
+/// frames old. Drawing everything that changed since then, and nothing else, makes it the new frame.
+struct PartialRedraw {
+    scene: SceneChanges,
+    clear_color: [f32; 4],
+    atlas_removals: u64,
+    /// What each of the frames that the next buffer has missed changed.
+    missed: [SceneChange; BUFFER_COUNT - 1],
+}
+
+impl PartialRedraw {
+    fn new() -> Self {
+        Self {
+            scene: SceneChanges::default(),
+            clear_color: [0.; 4],
+            atlas_removals: 0,
+            missed: [SceneChange::Everything; BUFFER_COUNT - 1],
+        }
+    }
+
+    /// The buffers may hold anything now: the next frames are drawn whole.
+    fn forget(&mut self) {
+        self.scene.forget();
+        self.missed = [SceneChange::Everything; BUFFER_COUNT - 1];
+    }
+
+    /// What `scene` changes of the frame before it, and what has to be drawn to bring the next buffer
+    /// to it.
+    fn plan(
+        &mut self,
+        scene: &Scene,
+        clear_color: [f32; 4],
+        atlas_removals: u64,
+    ) -> (SceneChange, SceneChange) {
+        if self.clear_color != clear_color || self.atlas_removals != atlas_removals {
+            self.scene.forget();
+            self.clear_color = clear_color;
+            self.atlas_removals = atlas_removals;
+        }
+        let change = self.scene.note(scene);
+        let draw = self
+            .missed
+            .iter()
+            .fold(change, |all, &missed| both(all, missed));
+        (change, draw)
+    }
+
+    /// The frame with this `change` is on its way to the screen and the next buffer is the current one.
+    fn presented(&mut self, change: SceneChange) {
+        self.missed.rotate_left(1);
+        self.missed[BUFFER_COUNT - 2] = change;
+    }
+}
+
+/// The part that `a` and `b` change together.
+fn both(a: SceneChange, b: SceneChange) -> SceneChange {
+    match (a, b) {
+        (SceneChange::Everything, _) | (_, SceneChange::Everything) => SceneChange::Everything,
+        (SceneChange::Nothing, other) | (other, SceneChange::Nothing) => other,
+        (SceneChange::Within(a), SceneChange::Within(b)) => SceneChange::Within(a.union(&b)),
+    }
+}
+
+/// `change` in whole pixels of a surface of this size, with a margin for what is smoothed over an
+/// edge; `None` is the whole surface.
+fn pixels_of(change: SceneChange, width: u32, height: u32) -> Option<RECT> {
+    let (width, height) = (width as i32, height as i32);
+    match change {
+        SceneChange::Everything => None,
+        SceneChange::Nothing => Some(RECT::default()),
+        SceneChange::Within(bounds) => {
+            const MARGIN: f32 = 2.;
+            let corner = bounds.bottom_right();
+            Some(RECT {
+                left: ((bounds.origin.x.0 - MARGIN).floor() as i32).clamp(0, width),
+                top: ((bounds.origin.y.0 - MARGIN).floor() as i32).clamp(0, height),
+                right: ((corner.x.0 + MARGIN).ceil() as i32).clamp(0, width),
+                bottom: ((corner.y.0 + MARGIN).ceil() as i32).clamp(0, height),
+            })
+        }
+    }
+}
+
+fn is_empty(area: &RECT) -> bool {
+    area.right <= area.left || area.bottom <= area.top
+}
+
+/// `GPUI_FULL_REDRAW=1` draws every frame whole, to compare.
+fn full_redraw_wanted() -> bool {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| std::env::var("GPUI_FULL_REDRAW").is_ok_and(|value| value == "1"))
 }
 
 struct DirectXRenderPipelines {
@@ -230,7 +334,8 @@ impl DirectXRendererDevices {
             ..
         } = directx_devices;
         let annotation = device_context.cast().ok();
-        let device_context1 = device_context.cast().ok();
+        let device_context1: Option<ID3D11DeviceContext1> = device_context.cast().ok();
+        let clears_parts = device_context1.is_some() && can_clear_parts(device);
 
         Ok(Self {
             adapter: adapter.clone(),
@@ -238,6 +343,7 @@ impl DirectXRendererDevices {
             device: device.clone(),
             device_context: device_context.clone(),
             device_context1,
+            clears_parts,
             annotation,
         })
     }
@@ -371,7 +477,7 @@ impl D3D11Renderer {
         self.resources.as_ref()?.render_target.clone()
     }
 
-    fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
+    fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32, area: Option<RECT>) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
         let device_context = &self
             .devices
@@ -398,13 +504,19 @@ impl D3D11Renderer {
             }],
         )?;
         unsafe {
-            device_context.ClearRenderTargetView(
-                resources
-                    .render_target_view
+            let target = resources
+                .render_target_view
+                .as_ref()
+                .context("missing render target view")?;
+            match area {
+                Some(area) => self
+                    .devices
                     .as_ref()
-                    .context("missing render target view")?,
-                clear_color,
-            );
+                    .and_then(|devices| devices.device_context1.as_ref())
+                    .context("a part of the target cannot be cleared")?
+                    .ClearView(target, clear_color, Some(&[area])),
+                None => device_context.ClearRenderTargetView(target, clear_color),
+            }
             device_context.ClearDepthStencilView(
                 resources
                     .depth_stencil_view
@@ -419,6 +531,12 @@ impl D3D11Renderer {
                 resources.depth_stencil_view.as_ref(),
             );
             device_context.RSSetState(&self.globals.rasterizer);
+            device_context.RSSetScissorRects(Some(&[area.unwrap_or(RECT {
+                left: 0,
+                top: 0,
+                right: resources.viewport.Width as i32,
+                bottom: resources.viewport.Height as i32,
+            })]));
             device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
             device_context
                 .VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
@@ -437,8 +555,10 @@ impl D3D11Renderer {
         Some(())
     }
 
+    /// Presents the frame that was drawn. `dirty`: only this part of it differs from the one before
+    /// (`None`: all of it may), which saves the compositor the rest.
     #[inline]
-    fn present(&mut self) -> Result<()> {
+    fn present(&mut self, dirty: Option<RECT>) -> Result<()> {
         let resources = self.resources.as_ref().context("resources missing")?;
         let swap_chain = resources
             .swap_chain
@@ -455,7 +575,35 @@ impl D3D11Renderer {
             Some(frame_latency) if frame_latency.wait() => 1,
             _ => 0,
         };
-        let result = unsafe { swap_chain.Present(sync_interval, DXGI_PRESENT(0)) };
+        let result = match dirty {
+            Some(dirty) => {
+                // (there has to be a rectangle: one unchanged pixel stands for "nothing")
+                let mut dirty = if is_empty(&dirty) {
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: 1,
+                        bottom: 1,
+                    }
+                } else {
+                    dirty
+                };
+                let parameters = DXGI_PRESENT_PARAMETERS {
+                    DirtyRectsCount: 1,
+                    pDirtyRects: &mut dirty,
+                    ..Default::default()
+                };
+                unsafe { swap_chain.Present1(sync_interval, DXGI_PRESENT(0), &parameters) }
+            }
+            None => unsafe { swap_chain.Present(sync_interval, DXGI_PRESENT(0)) },
+        };
+        // A status instead of a plain yes (the window is covered, say) leaves it open whether the
+        // buffers went round.
+        if result != S_OK
+            && let Some(resources) = self.resources.as_mut()
+        {
+            resources.partial.forget();
+        }
         result.ok().context("Presenting swap chain failed")
     }
 
@@ -669,8 +817,34 @@ impl D3D11Renderer {
         // while it is on)
         let started = std::time::Instant::now();
         let watching = crate::hybrid::watching_frames();
-        self.render(scene, clear_color(background_appearance))?;
-        self.present()?;
+        let clear_color = clear_color(background_appearance);
+        let partial = !full_redraw_wanted()
+            && self
+                .devices
+                .as_ref()
+                .is_some_and(|devices| devices.clears_parts);
+        let removals = self.atlas.removals();
+        let (size_x, size_y) = size;
+        let resources = self.resources.as_mut().context("resources missing")?;
+        let (change, draw) = if partial {
+            resources.partial.plan(scene, clear_color, removals)
+        } else {
+            (SceneChange::Everything, SceneChange::Everything)
+        };
+        let drawn = self
+            .render_part(scene, clear_color, pixels_of(draw, size_x, size_y))
+            .and_then(|()| {
+                if let Some(resources) = self.resources.as_mut() {
+                    resources.partial.presented(change);
+                }
+                self.present(pixels_of(change, size_x, size_y))
+            });
+        if drawn.is_err()
+            && let Some(resources) = self.resources.as_mut()
+        {
+            resources.partial.forget();
+        }
+        drawn?;
         crate::start_trace::mark_once("first frame present returns");
         crate::hybrid::note_first_frame();
         self.frames_drawn += 1;
@@ -696,8 +870,25 @@ impl D3D11Renderer {
     /// [`render_to_image`](Self::render_to_image) (which reads the target back
     /// instead), so the two cannot drift.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
+        if let Some(resources) = self.resources.as_mut() {
+            resources.partial.forget();
+        }
+        self.render_part(scene, clear_color, None)
+    }
+
+    /// [`render`](Self::render), only inside `area` (`None`: everywhere). The rest of the target keeps
+    /// what it has.
+    fn render_part(
+        &mut self,
+        scene: &Scene,
+        clear_color: [f32; 4],
+        area: Option<RECT>,
+    ) -> Result<()> {
+        if area.as_ref().is_some_and(is_empty) {
+            return Ok(());
+        }
         let depth_scale = quad_depth_scale(scene.quads.len());
-        self.pre_draw(&clear_color, depth_scale)?;
+        self.pre_draw(&clear_color, depth_scale, area)?;
         self.upload_scene_buffers(scene)?;
 
         let annotation = self
@@ -777,6 +968,25 @@ impl D3D11Renderer {
         }
         self.discard_depth_buffer();
         Ok(())
+    }
+
+    /// Draws `scene` into the target the way [`draw`](Self::draw) draws into the next buffer of a
+    /// window, without presenting it. Returns how many pixels it drew over.
+    #[cfg(test)]
+    pub(crate) fn render_as_next_buffer(
+        &mut self,
+        scene: &Scene,
+        clear_color: [f32; 4],
+    ) -> Result<u32> {
+        let removals = self.atlas.removals();
+        let resources = self.resources.as_mut().context("resources missing")?;
+        let (change, draw) = resources.partial.plan(scene, clear_color, removals);
+        resources.partial.presented(change);
+        let area = pixels_of(draw, self.width, self.height);
+        self.render_part(scene, clear_color, area)?;
+        Ok(area.map_or(self.width * self.height, |area| {
+            ((area.right - area.left) * (area.bottom - area.top)) as u32
+        }))
     }
 
     /// Render `scene` to an offscreen CPU image **without presenting** so
@@ -1292,6 +1502,7 @@ impl DirectXResources {
             depth_stencil_texture,
             depth_stencil_view,
             viewport,
+            partial: PartialRedraw::new(),
         })
     }
 
@@ -1314,6 +1525,7 @@ impl DirectXResources {
         self.depth_stencil_texture = depth_stencil_texture;
         self.depth_stencil_view = depth_stencil_view;
         self.viewport = viewport;
+        self.partial.forget();
         Ok(())
     }
 }
@@ -1961,6 +2173,21 @@ fn create_depth_stencil_texture_and_view(
     Ok((texture, view))
 }
 
+/// Whether `ClearView` works on this device (it came with Direct3D 11.1; an old driver may lack it).
+fn can_clear_parts(device: &ID3D11Device) -> bool {
+    let mut options = D3D11_FEATURE_DATA_D3D11_OPTIONS::default();
+    // SAFETY: the pointer and the size are those of the structure this feature is answered in.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D11_FEATURE_D3D11_OPTIONS,
+            &mut options as *mut _ as *mut _,
+            size_of::<D3D11_FEATURE_DATA_D3D11_OPTIONS>() as u32,
+        )
+    }
+    .is_ok()
+        && options.ClearView.as_bool()
+}
+
 #[inline]
 fn create_rasterizer_state(device: &ID3D11Device) -> Result<ID3D11RasterizerState> {
     let desc = D3D11_RASTERIZER_DESC {
@@ -1971,7 +2198,8 @@ fn create_rasterizer_state(device: &ID3D11Device) -> Result<ID3D11RasterizerStat
         DepthBiasClamp: 0.0,
         SlopeScaledDepthBias: 0.0,
         DepthClipEnable: true.into(),
-        ScissorEnable: false.into(),
+        // (every frame sets the rectangle: the whole target, or what the frame changes)
+        ScissorEnable: true.into(),
         MultisampleEnable: true.into(),
         AntialiasedLineEnable: false.into(),
     };
