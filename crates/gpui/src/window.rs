@@ -12246,6 +12246,26 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn test_a_corner_scale_of_one_window_draws_only_its_corners_again(cx: &mut TestAppContext) {
+        let (window, other) = (window_with_round_corners(cx), window_with_round_corners(cx));
+        let scale_factor = cx
+            .update_window(window.into(), |_, window, _| window.scale_factor())
+            .unwrap();
+        let mut changes = crate::SceneChanges::default();
+        let mut others = crate::SceneChanges::default();
+        redrawn(window, &mut changes, cx);
+        redrawn(other, &mut others, cx);
+        for scale in [Some(0.5), Some(0.), None] {
+            cx.update_window(window.into(), |_, window, _| {
+                window.set_corner_radius_scale(scale)
+            })
+            .unwrap();
+            assert_round_corners_are_redrawn(redrawn(window, &mut changes, cx), scale_factor);
+            assert_eq!(redrawn(other, &mut others, cx), crate::SceneChange::Nothing);
+        }
+    }
+
     pub(super) struct PaintTestView(pub(super) Rc<dyn Fn(&mut Window)>);
 
     impl Render for PaintTestView {
