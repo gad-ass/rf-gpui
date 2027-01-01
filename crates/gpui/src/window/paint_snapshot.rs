@@ -338,6 +338,79 @@ mod tests {
         });
     }
 
+    /// What a renderer that keeps the last frame has to draw again when a region moves, grows, fades
+    /// and goes: the place it had and the place it has, and nothing when it stays.
+    #[gpui::test]
+    fn a_transformed_region_is_drawn_again_where_it_was_and_where_it_is(cx: &mut TestAppContext) {
+        use crate::{SceneChange, SceneChanges};
+
+        let (paint, ref mut cx) = stage(cx);
+        let transform = Rc::new(std::cell::Cell::new(None));
+        *paint.borrow_mut() = Box::new({
+            let (transform, image) = (transform.clone(), image());
+            move |window| {
+                window.paint_quad(fill(
+                    Bounds::new(point(px(0.), px(0.)), size(px(300.), px(300.))),
+                    rgb(0xffffff),
+                ));
+                if let Some(transform) = transform.get() {
+                    paint_through(window, transform, |window| {
+                        window.paint_quad(fill(square(), rgb(0xff0000)).corner_radii(px(8.)));
+                        paint_image(window, &image);
+                    });
+                }
+            }
+        });
+        let at = |scale: f32, x: f32, opacity: f32| PaintTransform {
+            scale,
+            origin: square().origin,
+            offset: point(px(x), px(0.)),
+            opacity,
+        };
+        let place = |transform: PaintTransform| {
+            Bounds::new(
+                square().origin + transform.offset,
+                square().size.map(|side| side * transform.scale),
+            )
+        };
+        let mut changes = SceneChanges::default();
+        draw(cx);
+        cx.update(|window, _| changes.note(&window.rendered_frame.scene));
+        let mut before = None;
+        for now in [
+            Some(at(1., 0., 1.)),
+            Some(at(1.5, 0., 1.)),
+            Some(at(0.5, 80., 1.)),
+            Some(at(0.5, 80., 0.5)),
+            Some(at(1., 80., 0.5)),
+            None,
+        ] {
+            transform.set(now);
+            draw(cx);
+            let (change, factor) = cx.update(|window, _| {
+                (
+                    changes.note(&window.rendered_frame.scene),
+                    window.scale_factor(),
+                )
+            });
+            let expected = [before, now]
+                .into_iter()
+                .flatten()
+                .map(|transform| place(transform).scale(factor))
+                .reduce(|a, b| a.union(&b))
+                .unwrap();
+            assert_eq!(
+                change,
+                SceneChange::Within(expected),
+                "{before:?} to {now:?}"
+            );
+            draw(cx);
+            let still = cx.update(|window, _| changes.note(&window.rendered_frame.scene));
+            assert_eq!(still, SceneChange::Nothing, "{now:?} once more");
+            before = now;
+        }
+    }
+
     /// The runs of device pixels of `color` that are left to see along a line across the window, at
     /// `at` on the other axis, once all the quads are painted one over the other.
     fn runs(window: &Window, color: crate::Rgba, across: bool, at: f32) -> Vec<usize> {
