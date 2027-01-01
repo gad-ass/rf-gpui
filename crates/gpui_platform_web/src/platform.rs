@@ -542,6 +542,7 @@ impl Platform for WebPlatform {
             CursorStyle::ResizeUp | CursorStyle::ResizeDown | CursorStyle::ResizeUpDown => {
                 "ns-resize"
             }
+            CursorStyle::AllScroll => "all-scroll",
             CursorStyle::ResizeUpLeftDownRight => "nesw-resize",
             CursorStyle::ResizeUpRightDownLeft => "nwse-resize",
             CursorStyle::ResizeColumn => "col-resize",

@@ -2472,8 +2472,16 @@ pub struct PlatformInputHandler {
 }
 
 /// IME input can arrive without a character-producing key press.
-fn hide_cursor_for_text_input(text: &str, cx: &App) {
-    if !text.is_empty() && cx.cursor_hide_mode.hides_on_text_input() {
+fn hide_cursor_for_text_input(
+    handler: &mut dyn InputHandler,
+    text: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !text.is_empty()
+        && cx.cursor_hide_mode.hides_on_text_input()
+        && handler.hides_cursor_on_text_input(window, cx)
+    {
         cx.platform.hide_cursor_until_mouse_moves();
     }
 }
@@ -2547,7 +2555,7 @@ impl PlatformInputHandler {
     pub fn replace_text_in_range(&mut self, replacement_range: Option<Range<usize>>, text: &str) {
         self.cx
             .update(|window, cx| {
-                hide_cursor_for_text_input(text, cx);
+                hide_cursor_for_text_input(self.handler.as_mut(), text, window, cx);
                 self.handler
                     .replace_text_in_range(replacement_range, text, window, cx);
             })
@@ -2570,7 +2578,7 @@ impl PlatformInputHandler {
     ) {
         self.cx
             .update(|window, cx| {
-                hide_cursor_for_text_input(new_text, cx);
+                hide_cursor_for_text_input(self.handler.as_mut(), new_text, window, cx);
                 self.handler.replace_and_mark_text_in_range(
                     range_utf16,
                     new_text,
@@ -2964,6 +2972,17 @@ pub trait InputHandler: 'static {
 
     /// Returns whether this handler is accepting text input to be inserted.
     fn accepts_text_input(&mut self, _window: &mut Window, _cx: &mut App) -> bool {
+        true
+    }
+
+    /// Returns whether text input delivered to this handler hides the mouse cursor
+    /// until the mouse moves, when [`CursorHideMode`](crate::CursorHideMode) allows
+    /// hiding on text input.
+    ///
+    /// Defaults to `true`. A view that registers an input handler only to receive
+    /// IME input for type-ahead (such as a file list) rather than an editable text
+    /// field can return `false` so character keys and IME text leave the pointer visible.
+    fn hides_cursor_on_text_input(&mut self, _window: &mut Window, _cx: &mut App) -> bool {
         true
     }
 
@@ -3550,6 +3569,10 @@ pub enum CursorStyle {
     /// A resize cursor directing up and down
     /// corresponds to the CSS cursor value `ns-resize`
     ResizeUpDown,
+
+    /// A cursor pointing in all four directions, for content that is moved up, down and sideways
+    /// corresponds to the CSS cursor value `all-scroll`
+    AllScroll,
 
     /// A resize cursor directing up-left and down-right
     /// corresponds to the CSS cursor value `nesw-resize`

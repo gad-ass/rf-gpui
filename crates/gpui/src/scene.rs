@@ -2,8 +2,10 @@
 #![cfg_attr(windows, allow(dead_code))]
 
 mod bounds_tree;
+mod changes;
 
 use bounds_tree::BoundsTree;
+pub use changes::{SceneChange, SceneChanges};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -1251,8 +1253,7 @@ impl PrimitiveBatch {
     }
 }
 
-#[derive(Default, Debug, Copy, Clone)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Default, Debug, Copy, Clone, PartialEq)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct Quad {
@@ -1272,8 +1273,7 @@ impl From<Quad> for Primitive {
     }
 }
 
-#[derive(Debug, Copy, Clone)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Debug, Copy, Clone, PartialEq)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct Underline {
@@ -1295,8 +1295,7 @@ impl From<Underline> for Primitive {
     }
 }
 
-#[derive(Debug, Copy, Clone)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Debug, Copy, Clone, PartialEq)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct Shadow {
@@ -1329,7 +1328,7 @@ pub enum BorderStyle {
     Dashed = 1,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct MonochromeSprite {
@@ -1394,7 +1393,7 @@ impl From<MonochromeSprite> for Primitive {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct SubpixelSprite {
@@ -1413,7 +1412,7 @@ impl From<SubpixelSprite> for Primitive {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct PolychromeSprite {
@@ -1513,8 +1512,7 @@ impl From<PaintNativeView> for Primitive {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct PathPaint {
@@ -1526,8 +1524,7 @@ pub struct PathPaint {
     pub pad: u32, // align to 8 bytes
 }
 
-#[derive(Clone, Debug)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Clone, Debug, PartialEq)]
 #[expect(missing_docs)]
 pub struct PaintedPath {
     order: DrawOrder,

@@ -8,9 +8,9 @@ use crate::{
     IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId,
     ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent,
     MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement,
-    PinchEvent, Pixels, Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement,
-    Styled, TooltipId, Visibility, Window, WindowControlArea, element::ElementBox,
-    geometry::PrecisePixels, point, size, window::ElementMouseListener,
+    PinchEvent, Pixels, Point, Render, ScrollEvent, ScrollRoom, SharedString, Size, Style,
+    StyleRefinement, Styled, TooltipId, Visibility, Window, WindowControlArea, element::ElementBox,
+    geometry::PrecisePixels, point, px, size, window::ElementMouseListener,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -3116,6 +3116,15 @@ impl Interactivity {
             let scroll_max = self.scroll_max;
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
+                    // (less than a pixel is what layout rounds, not something to scroll)
+                    if window.tell_scroll_room(|| ScrollRoom {
+                        horizontal: overflow.x == Overflow::Scroll
+                            && Pixels::from(scroll_max.x) >= px(1.),
+                        vertical: overflow.y == Overflow::Scroll
+                            && Pixels::from(scroll_max.y) >= px(1.),
+                    }) {
+                        return;
+                    }
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;
                     let mut delta = event.delta.pixel_delta(line_height);
@@ -6175,6 +6184,34 @@ mod tests {
         });
         cx.run_frame();
         cx.debug_bounds("content").unwrap().origin
+    }
+
+    #[gpui::test]
+    fn a_point_tells_where_it_can_be_scrolled(cx: &mut TestAppContext) {
+        let mut check = |build, horizontal, vertical| {
+            let (_, ref mut cx) = cx.add_window_view(|_, _| ScrollViewport { build });
+            let origin = cx.debug_bounds("content").unwrap().origin;
+            let ask = |cx: &mut VisualTestContext, at: f32| {
+                cx.update(|window, cx| window.scroll_room_at(point(px(at), px(at)), cx))
+            };
+            let room = ScrollRoom {
+                horizontal,
+                vertical,
+            };
+            assert_eq!(ask(cx, 25.), room);
+            assert_eq!(ask(cx, 300.), ScrollRoom::default(), "beside the box");
+            assert_eq!(ask(cx, 25.), room, "one answer does not stay for the next");
+            cx.run_frame();
+            assert_eq!(cx.debug_bounds("content").unwrap().origin, origin);
+            // and the scrolls after it are scrolls again
+            let delta = ScrollDelta::Pixels(point(px(-10.), px(0.)));
+            let moved = scroll_content(cx, delta, TouchPhase::Started) - origin;
+            assert_eq!(moved.x, if horizontal { px(-10.) } else { px(0.) });
+        };
+        check(|| div().id("both").overflow_scroll(), true, true);
+        check(|| div().id("x").overflow_x_scroll(), true, false);
+        check(|| div().id("y").overflow_y_scroll(), false, true);
+        check(|| div().id("none").overflow_hidden(), false, false);
     }
 
     #[gpui::test]

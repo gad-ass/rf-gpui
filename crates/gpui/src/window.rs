@@ -20,11 +20,12 @@ use crate::{
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
     PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage, RenderSvgParams,
     ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels,
-    Scene, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
-    SubpixelSprite, Subscription, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
+    Scene, ScrollDelta, ScrollEvent, ScrollRoom, Shadow, SharedString, Size, SpriteAnimationId,
+    StrikethroughStyle, Style, SubpixelSprite, Subscription, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
+    WindowVisibility,
     app::Effect,
     arena::Arena,
     element::PathHash,
@@ -1319,6 +1320,8 @@ pub struct Window {
     default_prevented: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
+    /// The answers so far while `scroll_room_at` asks, `None` at any other time.
+    scroll_room: Option<ScrollRoom>,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -2517,6 +2520,7 @@ impl Window {
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
+            scroll_room: None,
             modifiers,
             capslock,
             scale_factor,
@@ -4258,6 +4262,16 @@ impl Window {
         self.tooltip_bounds.take();
 
         self.a11y.sync_active_flag();
+        if self.a11y.hold_heavy_tree(cx.background_executor().now()) {
+            self.a11y.quiet = Some(self.spawn(cx, async move |cx| {
+                cx.background_executor().timer(a11y::QUIET).await;
+                cx.update(|window, _| {
+                    window.a11y.release_heavy_tree();
+                    window.refresh();
+                })
+                .log_err();
+            }));
+        }
         if self.a11y.is_active() {
             let scale = self.scale_factor();
             self.a11y.begin_frame(accesskit::Rect {
@@ -4385,6 +4399,7 @@ impl Window {
                 scale_factor: self.scale_factor,
                 tab_stop_count: self.rendered_frame.tab_stops.tab_stop_count(),
             };
+            let sending = cx.background_executor().now();
             // clear the builder state regardless
             let tree_update = self.a11y.end_frame(frame_info);
 
@@ -4395,6 +4410,8 @@ impl Window {
                 );
                 self.platform_window.a11y_tree_update(tree_update);
             }
+            let took = cx.background_executor().now().duration_since(sending);
+            self.a11y.tree_sent(took);
         }
     }
 
@@ -6524,6 +6541,41 @@ impl Window {
                     .join(" ")
             })
             .unwrap_or_else(|| action.name().to_string())
+    }
+
+    /// The directions in which what is under `position` can be scrolled, counting every box that
+    /// a scroll there would reach.
+    ///
+    /// Nothing is kept for this between calls: the question goes through the window as a
+    /// [`ScrollEvent`] that scrolls by nothing, and what scrolls there answers it. An element that
+    /// scrolls in a listener of its own answers with [`Window::tell_scroll_room`]. Like any
+    /// scroll, it leaves [`Window::mouse_position`] at `position`. Call it between events, not
+    /// from inside an event listener.
+    pub fn scroll_room_at(&mut self, position: Point<Pixels>, cx: &mut App) -> ScrollRoom {
+        self.scroll_room = Some(ScrollRoom::default());
+        self.dispatch_event(
+            PlatformInput::Scroll(ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(Point::default()),
+                ..Default::default()
+            }),
+            cx,
+        );
+        self.scroll_room.take().unwrap_or_default()
+    }
+
+    /// Answers [`Window::scroll_room_at`] from a listener for [`ScrollEvent`]. Returns whether the
+    /// event is that question; it is then no scroll, and there is nothing else to do for it.
+    pub fn tell_scroll_room(&mut self, room: impl FnOnce() -> ScrollRoom) -> bool {
+        let Some(known) = self.scroll_room else {
+            return false;
+        };
+        let room = room();
+        self.scroll_room = Some(ScrollRoom {
+            horizontal: known.horizontal || room.horizontal,
+            vertical: known.vertical || room.vertical,
+        });
+        true
     }
 
     /// Dispatch a mouse, keyboard, or touch event on the window.

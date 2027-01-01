@@ -10,8 +10,8 @@
 use crate::{
     Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, ContentMask, DispatchPhase, Edges,
     Element, EntityId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
-    Overflow, Pixels, Point, ScrollEvent, Size, Style, StyleRefinement, Styled, Window, point, px,
-    size,
+    Overflow, Pixels, Point, ScrollEvent, ScrollRoom, Size, Style, StyleRefinement, Styled, Window,
+    point, px, size,
 };
 use refineable::Refineable as _;
 use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
@@ -1668,6 +1668,12 @@ impl Element for List {
         let hitbox_id = prepaint.hitbox.id;
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
+                if window.tell_scroll_room(|| ScrollRoom {
+                    horizontal: false,
+                    vertical: list_state.max_offset_for_scrollbar().y >= px(1.),
+                }) {
+                    return;
+                }
                 list_state.0.borrow_mut().scroll(
                     &mut scroll_top,
                     height,
@@ -1778,6 +1784,18 @@ mod test {
         Pixels, Render, Styled, TestAppContext, VisualTestContext, Window, canvas, div, list,
         point, px, size,
     };
+
+    #[gpui::test]
+    fn test_scroll_room_tells_whether_items_overflow(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        for (items, vertical) in [(2, false), (20, true)] {
+            let state = ListState::new(items, crate::ListAlignment::Top, px(2000.));
+            draw_list(&state, 200., |_| div().h(px(50.)).into_any(), cx);
+            let room = cx.update(|window, cx| window.scroll_room_at(point(px(20.), px(20.)), cx));
+            assert_eq!((room.horizontal, room.vertical), (false, vertical));
+            assert_eq!(state.logical_scroll_top(), list_offset(0, 0.));
+        }
+    }
 
     #[gpui::test]
     fn test_follow_tail_waits_for_unknown_trailing_items(cx: &mut TestAppContext) {

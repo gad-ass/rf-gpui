@@ -346,6 +346,155 @@ mod tests {
         }
     }
 
+    /// A picture of `count` random shapes, some of them see-through, on a full background.
+    fn random_shapes(random: &mut impl FnMut(u32) -> f32, count: usize) -> Vec<gpui::Primitive> {
+        let mut shapes = vec![solid_quad(0., 0., 160., 120., gpui::white()).into()];
+        shapes.extend((0..count).map(|_| random_shape(random)));
+        shapes
+    }
+
+    fn random_shape(random: &mut impl FnMut(u32) -> f32) -> gpui::Primitive {
+        use gpui::{Corners, Edges, Shadow, Underline};
+
+        let color = gpui::hsla(random(100) / 100., 0.8, 0.5, 0.3 + random(8) / 10.);
+        let (x, y) = (
+            random(150) - 10. + random(4) / 4.,
+            random(110) - 10. + random(4) / 4.,
+        );
+        let mut quad = solid_quad(x, y, 4. + random(50), 4. + random(40), color);
+        quad.content_mask = gpui::ContentMask {
+            bounds: solid_quad(random(40), random(30), 100., 80., color).bounds,
+        };
+        match random(5) as u32 {
+            0 => Underline {
+                order: 0,
+                wave_thickness: 2f32.into(),
+                bounds: gpui::Bounds {
+                    size: Size {
+                        width: quad.bounds.size.width,
+                        height: 6f32.into(),
+                    },
+                    ..quad.bounds
+                },
+                content_mask: quad.content_mask,
+                color,
+                thickness: 2f32.into(),
+                wavy: (random(2) > 0.).into(),
+            }
+            .into(),
+            1 => {
+                let blur = 1. + random(6);
+                Shadow {
+                    order: 0,
+                    blur_radius: blur.into(),
+                    bounds: quad.bounds.dilate((blur * 3.).into()),
+                    corner_radii: Corners::all(3f32.into()),
+                    content_mask: quad.content_mask,
+                    color,
+                    shape_bounds: quad.bounds,
+                    shape_corner_radii: Corners::all(3f32.into()),
+                    inset: false.into(),
+                    pad: 0,
+                }
+                .into()
+            }
+            kind => {
+                quad.corner_radii = Corners::all((kind as f32 * 2. - 4.).into());
+                quad.border_widths = Edges::all((random(3)).into());
+                quad.border_color = gpui::black();
+                quad.into()
+            }
+        }
+    }
+
+    /// Hundreds of small changes to a picture, each drawn into a buffer that is three frames old, as a
+    /// window's are: every frame has to be the one that drawing everything gives, pixel for pixel.
+    #[test]
+    fn drawing_only_what_changed_gives_the_same_frames() -> Result<()> {
+        let devices = DirectXDevices::create(true)?;
+        let size = device_size(160, 120);
+        let mut whole = D3D11Renderer::new_offscreen(&devices, headless_font_rendering_params())?;
+        let mut partial = D3D11Renderer::new_offscreen(&devices, headless_font_rendering_params())?;
+        whole.try_resize(size)?;
+        partial.try_resize(size)?;
+        let target = partial.render_target().expect("a target");
+        let mut description = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: the textures are of the devices above and of one size and format.
+        let buffers = unsafe {
+            target.GetDesc(&mut description);
+            (0..3)
+                .map(|_| {
+                    let mut buffer = None;
+                    devices
+                        .device
+                        .CreateTexture2D(&description, None, Some(&mut buffer))?;
+                    buffer.context("no texture")
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut random = move |below: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 20) % u64::from(below)) as f32
+        };
+        let mut shapes = random_shapes(&mut random, 14);
+        let (mut drawn, frames) = (0, 400);
+        for frame in 0..frames {
+            match random(6) as u32 {
+                0 if shapes.len() > 2 => {
+                    shapes.remove(1 + random(shapes.len() as u32 - 1) as usize);
+                }
+                1 => shapes.push(random_shape(&mut random)),
+                2 | 3 => {
+                    let at = 1 + random(shapes.len() as u32 - 1) as usize;
+                    shapes[at] = random_shape(&mut random);
+                }
+                4 if frame % 50 == 0 => shapes = random_shapes(&mut random, 14),
+                // (the same picture again)
+                _ => {}
+            }
+            let mut scene = Scene::default();
+            for shape in &shapes {
+                scene.insert_primitive(shape.clone());
+            }
+            scene.finish();
+            let clear = if frame < 300 {
+                CLEAR_COLOR
+            } else {
+                [0.2, 0.1, 0., 1.]
+            };
+
+            let buffer = &buffers[frame % 3];
+            // SAFETY: as above.
+            unsafe { devices.device_context.CopyResource(&target, buffer) };
+            drawn += partial.render_as_next_buffer(&scene, clear)?;
+            unsafe { devices.device_context.CopyResource(buffer, &target) };
+            whole.render(&scene, clear)?;
+
+            let background = gpui::WindowBackgroundAppearance::Opaque;
+            let (got, wanted) = (
+                partial.read_render_target(background)?,
+                whole.read_render_target(background)?,
+            );
+            let wrong = got
+                .pixels()
+                .iter()
+                .zip(wanted.pixels())
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(wrong, 0, "frame {frame}: {wrong} pixels differ");
+        }
+        let all = frames as u32 * 160 * 120;
+        assert!(
+            drawn < all / 2,
+            "{drawn} of {all} pixels were drawn: little was saved"
+        );
+        Ok(())
+    }
+
     #[test]
     fn a_scene_is_drawn_on_the_software_rasterizer() -> Result<()> {
         let devices = DirectXDevices::create(true)?;

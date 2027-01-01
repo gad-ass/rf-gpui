@@ -110,6 +110,7 @@ pub(crate) fn load_cursor(style: CursorStyle) -> windows::core::Result<HCURSOR> 
         | CursorStyle::ResizeDown
         | CursorStyle::ResizeUpDown
         | CursorStyle::ResizeRow => IDC_SIZENS,
+        CursorStyle::AllScroll => IDC_SIZEALL,
         CursorStyle::ResizeUpLeftDownRight => IDC_SIZENWSE,
         CursorStyle::ResizeUpRightDownLeft => IDC_SIZENESW,
         CursorStyle::OperationNotAllowed => IDC_NO,
@@ -236,8 +237,17 @@ impl Drop for ComApartment {
 
 #[cfg(test)]
 mod tests {
-    use super::frame_is_dark;
-    use gpui::WindowAppearance;
+    use super::{frame_is_dark, load_cursor};
+    use gpui::{CursorStyle, WindowAppearance};
+    use windows::Win32::UI::WindowsAndMessaging::{IDC_SIZEALL, LoadCursorW};
+
+    #[test]
+    fn all_scroll_is_the_systems_pointer_with_four_arrows() {
+        // SAFETY: A predefined system cursor. Windows owns the shared handle.
+        let four_arrows = unsafe { LoadCursorW(None, IDC_SIZEALL) }.unwrap();
+        assert_eq!(load_cursor(CursorStyle::AllScroll).unwrap(), four_arrows);
+        assert_ne!(load_cursor(CursorStyle::ResizeUpDown).unwrap(), four_arrows);
+    }
 
     #[test]
     fn the_apps_choice_of_light_or_dark_wins_over_the_systems_appearance() {
