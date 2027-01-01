@@ -644,6 +644,17 @@ pub struct ScrollEvent {
     pub source: ScrollSource,
 }
 
+/// The directions in which what is under a point has somewhere to scroll.
+/// See [`Window::scroll_room_at`](crate::Window::scroll_room_at).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScrollRoom {
+    /// Something there is wider than the box it scrolls in.
+    pub horizontal: bool,
+
+    /// Something there is taller than the box it scrolls in.
+    pub vertical: bool,
+}
+
 /// The former name of [`ScrollEvent`].
 #[deprecated(since = "0.3.0", note = "renamed to `ScrollEvent`")]
 pub type ScrollWheelEvent = ScrollEvent;
